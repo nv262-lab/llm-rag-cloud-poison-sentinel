@@ -1,0 +1,411 @@
+{
+  "dashboard": {
+    "title": "LLM-RAG Poison Sentinel - Attack Detection & Forensics",
+    "tags": ["rag", "security", "poisoning", "multi-cloud"],
+    "timezone": "utc",
+    "schemaVersion": 38,
+    "version": 1,
+    "refresh": "30s",
+    "time": {
+      "from": "now-6h",
+      "to": "now"
+    },
+    "panels": [
+      {
+        "id": 1,
+        "title": "Attack Detection Overview",
+        "type": "stat",
+        "gridPos": {"x": 0, "y": 0, "w": 6, "h": 4},
+        "targets": [
+          {
+            "expr": "sum(rate(rag_poisoning_attacks_total[5m]))",
+            "legendFormat": "Attack Rate",
+            "refId": "A"
+          }
+        ],
+        "options": {
+          "colorMode": "background",
+          "graphMode": "area",
+          "justifyMode": "auto",
+          "orientation": "auto",
+          "reduceOptions": {
+            "values": false,
+            "fields": "",
+            "calcs": ["lastNotNull"]
+          },
+          "text": {},
+          "textMode": "auto"
+        },
+        "fieldConfig": {
+          "defaults": {
+            "mappings": [],
+            "thresholds": {
+              "mode": "absolute",
+              "steps": [
+                {"value": null, "color": "green"},
+                {"value": 5, "color": "yellow"},
+                {"value": 10, "color": "red"}
+              ]
+            },
+            "unit": "reqps"
+          }
+        }
+      },
+      {
+        "id": 2,
+        "title": "Detection Rate by Cloud Provider",
+        "type": "timeseries",
+        "gridPos": {"x": 6, "y": 0, "w": 18, "h": 8},
+        "targets": [
+          {
+            "expr": "sum(rate(rag_poisoning_detections_total[5m])) by (cloud_provider)",
+            "legendFormat": "{{cloud_provider}}",
+            "refId": "A"
+          }
+        ],
+        "options": {
+          "legend": {"displayMode": "list", "placement": "bottom"},
+          "tooltip": {"mode": "multi"}
+        },
+        "fieldConfig": {
+          "defaults": {
+            "custom": {
+              "drawStyle": "line",
+              "lineInterpolation": "smooth",
+              "fillOpacity": 20,
+              "showPoints": "auto"
+            },
+            "unit": "reqps",
+            "color": {"mode": "palette-classic"}
+          }
+        }
+      },
+      {
+        "id": 3,
+        "title": "Embedding Drift Score",
+        "type": "gauge",
+        "gridPos": {"x": 0, "y": 8, "w": 8, "h": 6},
+        "targets": [
+          {
+            "expr": "avg(rag_embedding_drift_score) by (cloud_provider)",
+            "legendFormat": "{{cloud_provider}}",
+            "refId": "A"
+          }
+        ],
+        "options": {
+          "showThresholdLabels": false,
+          "showThresholdMarkers": true
+        },
+        "fieldConfig": {
+          "defaults": {
+            "min": 0,
+            "max": 1,
+            "thresholds": {
+              "mode": "absolute",
+              "steps": [
+                {"value": null, "color": "green"},
+                {"value": 0.3, "color": "yellow"},
+                {"value": 0.5, "color": "red"}
+              ]
+            },
+            "unit": "percentunit"
+          }
+        }
+      },
+      {
+        "id": 4,
+        "title": "Detection Latency Distribution",
+        "type": "heatmap",
+        "gridPos": {"x": 8, "y": 8, "w": 16, "h": 6},
+        "targets": [
+          {
+            "expr": "sum(rate(rag_poisoning_detection_latency_seconds_bucket[5m])) by (le, cloud_provider)",
+            "legendFormat": "{{cloud_provider}}",
+            "format": "heatmap",
+            "refId": "A"
+          }
+        ],
+        "options": {
+          "calculate": false,
+          "cellGap": 2,
+          "cellRadius": 0,
+          "yAxis": {
+            "decimals": 0,
+            "unit": "s"
+          }
+        }
+      },
+      {
+        "id": 5,
+        "title": "Attack Types Distribution (Last Hour)",
+        "type": "piechart",
+        "gridPos": {"x": 0, "y": 14, "w": 8, "h": 8},
+        "targets": [
+          {
+            "expr": "sum(increase(rag_poisoning_attacks_total[1h])) by (attack_type)",
+            "legendFormat": "{{attack_type}}",
+            "refId": "A"
+          }
+        ],
+        "options": {
+          "legend": {"displayMode": "table", "placement": "right"},
+          "pieType": "donut",
+          "reduceOptions": {
+            "values": false,
+            "fields": "",
+            "calcs": ["lastNotNull"]
+          }
+        }
+      },
+      {
+        "id": 6,
+        "title": "Remediation Latency by Action Type",
+        "type": "barchart",
+        "gridPos": {"x": 8, "y": 14, "w": 16, "h": 8},
+        "targets": [
+          {
+            "expr": "histogram_quantile(0.95, sum(rate(rag_poisoning_remediation_latency_seconds_bucket[5m])) by (le, remediation_type))",
+            "legendFormat": "{{remediation_type}} (p95)",
+            "refId": "A"
+          },
+          {
+            "expr": "histogram_quantile(0.99, sum(rate(rag_poisoning_remediation_latency_seconds_bucket[5m])) by (le, remediation_type))",
+            "legendFormat": "{{remediation_type}} (p99)",
+            "refId": "B"
+          }
+        ],
+        "options": {
+          "orientation": "horizontal",
+          "xTickLabelRotation": 0,
+          "groupWidth": 0.7,
+          "barRadius": 0,
+          "showValue": "auto",
+          "legend": {"displayMode": "list", "placement": "bottom"}
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "s",
+            "color": {"mode": "palette-classic"}
+          }
+        }
+      },
+      {
+        "id": 7,
+        "title": "Quarantine Object Count",
+        "type": "stat",
+        "gridPos": {"x": 0, "y": 22, "w": 6, "h": 4},
+        "targets": [
+          {
+            "expr": "sum(rag_quarantine_object_count) by (cloud_provider)",
+            "legendFormat": "{{cloud_provider}}",
+            "refId": "A"
+          }
+        ],
+        "options": {
+          "colorMode": "value",
+          "graphMode": "area",
+          "orientation": "auto",
+          "reduceOptions": {
+            "values": false,
+            "fields": "",
+            "calcs": ["lastNotNull"]
+          }
+        },
+        "fieldConfig": {
+          "defaults": {
+            "thresholds": {
+              "mode": "absolute",
+              "steps": [
+                {"value": null, "color": "green"},
+                {"value": 500, "color": "yellow"},
+                {"value": 1000, "color": "red"}
+              ]
+            },
+            "unit": "short"
+          }
+        }
+      },
+      {
+        "id": 8,
+        "title": "Corpus Document Status",
+        "type": "timeseries",
+        "gridPos": {"x": 6, "y": 22, "w": 18, "h": 6},
+        "targets": [
+          {
+            "expr": "sum(rag_corpus_document_count) by (status, cloud_provider)",
+            "legendFormat": "{{cloud_provider}} - {{status}}",
+            "refId": "A"
+          }
+        ],
+        "options": {
+          "legend": {"displayMode": "table", "placement": "right"},
+          "tooltip": {"mode": "multi"}
+        },
+        "fieldConfig": {
+          "defaults": {
+            "custom": {
+              "drawStyle": "line",
+              "lineInterpolation": "linear",
+              "fillOpacity": 10,
+              "stacking": {"mode": "normal"}
+            },
+            "unit": "short"
+          }
+        }
+      },
+      {
+        "id": 9,
+        "title": "Statistical Analysis - Detection Latency",
+        "type": "table",
+        "gridPos": {"x": 0, "y": 28, "w": 12, "h": 8},
+        "targets": [
+          {
+            "expr": "avg(rag_poisoning_detection_latency_seconds) by (cloud_provider)",
+            "legendFormat": "Mean",
+            "refId": "A",
+            "format": "table"
+          },
+          {
+            "expr": "stddev(rag_poisoning_detection_latency_seconds) by (cloud_provider)",
+            "legendFormat": "StdDev",
+            "refId": "B",
+            "format": "table"
+          },
+          {
+            "expr": "histogram_quantile(0.50, sum(rate(rag_poisoning_detection_latency_seconds_bucket[5m])) by (le, cloud_provider))",
+            "legendFormat": "Median (p50)",
+            "refId": "C",
+            "format": "table"
+          },
+          {
+            "expr": "histogram_quantile(0.95, sum(rate(rag_poisoning_detection_latency_seconds_bucket[5m])) by (le, cloud_provider))",
+            "legendFormat": "p95",
+            "refId": "D",
+            "format": "table"
+          },
+          {
+            "expr": "histogram_quantile(0.99, sum(rate(rag_poisoning_detection_latency_seconds_bucket[5m])) by (le, cloud_provider))",
+            "legendFormat": "p99",
+            "refId": "E",
+            "format": "table"
+          }
+        ],
+        "transformations": [
+          {
+            "id": "merge",
+            "options": {}
+          },
+          {
+            "id": "organize",
+            "options": {
+              "excludeByName": {"Time": true},
+              "indexByName": {},
+              "renameByName": {}
+            }
+          }
+        ],
+        "options": {
+          "showHeader": true,
+          "sortBy": []
+        },
+        "fieldConfig": {
+          "defaults": {
+            "unit": "s",
+            "decimals": 2
+          }
+        }
+      },
+      {
+        "id": 10,
+        "title": "Cross-Cloud Correlation Score",
+        "type": "stat",
+        "gridPos": {"x": 12, "y": 28, "w": 12, "h": 8},
+        "targets": [
+          {
+            "expr": "avg(rag_cross_cloud_correlation_score)",
+            "legendFormat": "Correlation",
+            "refId": "A"
+          }
+        ],
+        "options": {
+          "colorMode": "background",
+          "graphMode": "none",
+          "orientation": "auto",
+          "reduceOptions": {
+            "values": false,
+            "fields": "",
+            "calcs": ["lastNotNull"]
+          },
+          "text": {
+            "titleSize": 20,
+            "valueSize": 50
+          }
+        },
+        "fieldConfig": {
+          "defaults": {
+            "thresholds": {
+              "mode": "absolute",
+              "steps": [
+                {"value": null, "color": "green"},
+                {"value": 0.7, "color": "yellow"},
+                {"value": 0.9, "color": "red"}
+              ]
+            },
+            "unit": "percentunit",
+            "decimals": 3
+          }
+        }
+      },
+      {
+        "id": 11,
+        "title": "Alerts Timeline",
+        "type": "annotations",
+        "gridPos": {"x": 0, "y": 36, "w": 24, "h": 6},
+        "datasource": "Prometheus",
+        "options": {
+          "showTime": true,
+          "showTags": true,
+          "showUser": true,
+          "showAvatar": false
+        }
+      }
+    ],
+    "annotations": {
+      "list": [
+        {
+          "datasource": "Prometheus",
+          "enable": true,
+          "expr": "ALERTS{alertname=\"HighPoisoningRate\"}",
+          "iconColor": "red",
+          "name": "High Poisoning Rate",
+          "step": "60s",
+          "tagKeys": "cloud_provider,attack_type",
+          "textFormat": "High poisoning rate detected: {{cloud_provider}}",
+          "titleFormat": "Security Alert"
+        }
+      ]
+    },
+    "templating": {
+      "list": [
+        {
+          "name": "cloud",
+          "type": "query",
+          "datasource": "Prometheus",
+          "query": "label_values(rag_poisoning_attacks_total, cloud_provider)",
+          "multi": true,
+          "includeAll": true,
+          "current": {"value": "$__all", "text": "All"}
+        },
+        {
+          "name": "attack_type",
+          "type": "query",
+          "datasource": "Prometheus",
+          "query": "label_values(rag_poisoning_attacks_total, attack_type)",
+          "multi": true,
+          "includeAll": true,
+          "current": {"value": "$__all", "text": "All"}
+        }
+      ]
+    }
+  }
+}

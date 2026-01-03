@@ -1,0 +1,539 @@
+name: Multi-Cloud Automated Deployment
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Deployment environment'
+        required: true
+        default: 'dev'
+        type: choice
+        options:
+          - dev
+          - staging
+          - prod
+      deploy_aws:
+        description: 'Deploy to AWS'
+        required: true
+        type: boolean
+        default: true
+      deploy_azure:
+        description: 'Deploy to Azure'
+        required: true
+        type: boolean
+        default: true
+      deploy_gcp:
+        description: 'Deploy to GCP'
+        required: true
+        type: boolean
+        default: true
+      auto_run_experiments:
+        description: 'Automatically run attack simulations after deployment'
+        required: true
+        type: boolean
+        default: false
+
+permissions:
+  id-token: write   # Required for OIDC authentication
+  contents: read
+  pull-requests: write
+  issues: write
+
+env:
+  TERRAFORM_VERSION: '1.5.9'
+  PYTHON_VERSION: '3.11'
+  AWS_REGION: 'us-east-1'
+  AZURE_REGION: 'eastus'
+  GCP_REGION: 'us-central1'
+
+jobs:
+  # ==========================================================================
+  # VALIDATION JOB
+  # ==========================================================================
+  validate:
+    name: Validate Infrastructure Code
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+
+      - name: Terraform Format Check
+        working-directory: infrastructure/terraform
+        run: terraform fmt -check -recursive
+
+      - name: Terraform Init (Validation Only)
+        working-directory: infrastructure/terraform
+        run: terraform init -backend=false
+
+      - name: Terraform Validate
+        working-directory: infrastructure/terraform
+        run: terraform validate
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install Python Dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install pytest pylint black isort
+
+      - name: Run Python Linting
+        run: |
+          black --check src/
+          isort --check-only src/
+          pylint src/ --disable=C0114,C0115,C0116 || true
+
+      - name: Run Unit Tests
+        run: pytest src/rag/tests/ -v
+
+  # ==========================================================================
+  # SECURITY SCAN JOB
+  # ==========================================================================
+  security_scan:
+    name: Security Vulnerability Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Run Semgrep Security Scan
+        uses: returntocorp/semgrep-action@v1
+        with:
+          config: >-
+            p/security-audit
+            p/secrets
+            p/python
+            p/terraform
+          generateSarif: true
+
+      - name: Upload SARIF results
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: semgrep.sarif
+        if: always()
+
+      - name: Run Trivy Infrastructure Scan
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: 'config'
+          scan-ref: 'infrastructure/'
+          format: 'sarif'
+          output: 'trivy-results.sarif'
+
+      - name: Upload Trivy results
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-results.sarif
+        if: always()
+
+  # ==========================================================================
+  # AWS DEPLOYMENT JOB
+  # ==========================================================================
+  deploy_aws:
+    name: Deploy to AWS
+    runs-on: ubuntu-latest
+    needs: [validate, security_scan]
+    if: ${{ inputs.deploy_aws }}
+    outputs:
+      corpus_bucket: ${{ steps.terraform_output.outputs.corpus_bucket }}
+      logs_bucket: ${{ steps.terraform_output.outputs.logs_bucket }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS Credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: GitHubActions-${{ github.run_id }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+
+      - name: Generate Terraform Backend Configuration
+        working-directory: infrastructure/terraform
+        run: |
+          cat > backend.hcl <<EOF
+          bucket = "${{ secrets.AWS_TFSTATE_BUCKET }}"
+          key    = "llm-rag-poison-sentinel/${{ inputs.environment }}/terraform.tfstate"
+          region = "${{ env.AWS_REGION }}"
+          encrypt = true
+          dynamodb_table = "${{ secrets.AWS_TFSTATE_LOCK_TABLE }}"
+          EOF
+
+      - name: Terraform Init
+        working-directory: infrastructure/terraform
+        run: terraform init -backend-config=backend.hcl
+
+      - name: Terraform Plan
+        working-directory: infrastructure/terraform
+        run: |
+          terraform plan \
+            -var="environment=${{ inputs.environment }}" \
+            -var="aws_region=${{ env.AWS_REGION }}" \
+            -var="github_org=${{ github.repository_owner }}" \
+            -var="github_repo=${{ github.event.repository.name }}" \
+            -out=tfplan
+
+      - name: Terraform Apply
+        working-directory: infrastructure/terraform
+        run: terraform apply -auto-approve tfplan
+
+      - name: Extract Terraform Outputs
+        id: terraform_output
+        working-directory: infrastructure/terraform
+        run: |
+          echo "corpus_bucket=$(terraform output -raw aws_bucket_names | jq -r '.corpus')" >> $GITHUB_OUTPUT
+          echo "logs_bucket=$(terraform output -raw aws_bucket_names | jq -r '.logs')" >> $GITHUB_OUTPUT
+
+      - name: Upload Terraform State Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: terraform-state-aws-${{ inputs.environment }}
+          path: infrastructure/terraform/terraform.tfstate
+          retention-days: 30
+
+  # ==========================================================================
+  # AZURE DEPLOYMENT JOB
+  # ==========================================================================
+  deploy_azure:
+    name: Deploy to Azure
+    runs-on: ubuntu-latest
+    needs: [validate, security_scan]
+    if: ${{ inputs.deploy_azure }}
+    outputs:
+      storage_account: ${{ steps.terraform_output.outputs.storage_account }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Azure Login (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+
+      - name: Generate Azure Backend Configuration
+        working-directory: infrastructure/terraform
+        run: |
+          cat > backend.hcl <<EOF
+          storage_account_name = "${{ secrets.AZURE_STORAGE_ACCOUNT }}"
+          container_name       = "tfstate"
+          key                  = "llm-rag-poison-sentinel/${{ inputs.environment }}.tfstate"
+          use_azuread_auth     = true
+          EOF
+
+      - name: Terraform Init
+        working-directory: infrastructure/terraform
+        run: terraform init -backend-config=backend.hcl
+
+      - name: Terraform Plan
+        working-directory: infrastructure/terraform
+        run: |
+          terraform plan \
+            -var="environment=${{ inputs.environment }}" \
+            -var="azure_location=${{ env.AZURE_REGION }}" \
+            -var="azure_subscription_id=${{ secrets.AZURE_SUBSCRIPTION_ID }}" \
+            -var="github_org=${{ github.repository_owner }}" \
+            -var="github_repo=${{ github.event.repository.name }}" \
+            -target=module.azure_infrastructure \
+            -out=tfplan-azure
+
+      - name: Terraform Apply
+        working-directory: infrastructure/terraform
+        run: terraform apply -auto-approve tfplan-azure
+
+      - name: Extract Terraform Outputs
+        id: terraform_output
+        working-directory: infrastructure/terraform
+        run: |
+          echo "storage_account=$(terraform output -raw azure_container_names | jq -r '.corpus')" >> $GITHUB_OUTPUT
+
+  # ==========================================================================
+  # GCP DEPLOYMENT JOB
+  # ==========================================================================
+  deploy_gcp:
+    name: Deploy to GCP
+    runs-on: ubuntu-latest
+    needs: [validate, security_scan]
+    if: ${{ inputs.deploy_gcp }}
+    outputs:
+      corpus_bucket: ${{ steps.terraform_output.outputs.corpus_bucket }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud (OIDC)
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Setup Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+
+      - name: Generate GCP Backend Configuration
+        working-directory: infrastructure/terraform
+        run: |
+          cat > backend.hcl <<EOF
+          bucket = "${{ secrets.GCP_TFSTATE_BUCKET }}"
+          prefix = "llm-rag-poison-sentinel/${{ inputs.environment }}"
+          EOF
+
+      - name: Terraform Init
+        working-directory: infrastructure/terraform
+        run: terraform init -backend-config=backend.hcl
+
+      - name: Terraform Plan
+        working-directory: infrastructure/terraform
+        run: |
+          terraform plan \
+            -var="environment=${{ inputs.environment }}" \
+            -var="gcp_project_id=${{ secrets.GCP_PROJECT_ID }}" \
+            -var="gcp_region=${{ env.GCP_REGION }}" \
+            -var="github_org=${{ github.repository_owner }}" \
+            -var="github_repo=${{ github.event.repository.name }}" \
+            -target=module.gcp_infrastructure \
+            -out=tfplan-gcp
+
+      - name: Terraform Apply
+        working-directory: infrastructure/terraform
+        run: terraform apply -auto-approve tfplan-gcp
+
+      - name: Extract Terraform Outputs
+        id: terraform_output
+        working-directory: infrastructure/terraform
+        run: |
+          echo "corpus_bucket=$(terraform output -raw gcp_bucket_names | jq -r '.corpus')" >> $GITHUB_OUTPUT
+
+  # ==========================================================================
+  # LOG EXTRACTION JOB
+  # ==========================================================================
+  extract_logs:
+    name: Extract and Upload Cloud Logs
+    runs-on: ubuntu-latest
+    needs: [deploy_aws, deploy_azure, deploy_gcp]
+    if: always()
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install Dependencies
+        run: pip install boto3 azure-storage-blob google-cloud-logging
+
+      - name: Configure AWS Credentials
+        if: ${{ inputs.deploy_aws }}
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Extract AWS CloudWatch Logs
+        if: ${{ inputs.deploy_aws }}
+        run: |
+          python tools/log_aggregator.py \
+            --cloud aws \
+            --log-group "/aws/llm-rag-poison-sentinel/${{ inputs.environment }}" \
+            --output-dir data/logs/aws \
+            --format json
+
+      - name: Azure Login
+        if: ${{ inputs.deploy_azure }}
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Extract Azure Monitor Logs
+        if: ${{ inputs.deploy_azure }}
+        run: |
+          python tools/log_aggregator.py \
+            --cloud azure \
+            --workspace-id "${{ secrets.AZURE_LOG_ANALYTICS_WORKSPACE }}" \
+            --output-dir data/logs/azure \
+            --format json
+
+      - name: Authenticate to GCP
+        if: ${{ inputs.deploy_gcp }}
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Extract GCP Cloud Logging
+        if: ${{ inputs.deploy_gcp }}
+        run: |
+          python tools/log_aggregator.py \
+            --cloud gcp \
+            --project-id "${{ secrets.GCP_PROJECT_ID }}" \
+            --output-dir data/logs/gcp \
+            --format json
+
+      - name: Upload Logs Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cloud-logs-${{ inputs.environment }}-${{ github.run_id }}
+          path: data/logs/
+          retention-days: 90
+
+  # ==========================================================================
+  # ATTACK SIMULATION JOB
+  # ==========================================================================
+  run_experiments:
+    name: Run Attack Simulations
+    runs-on: ubuntu-latest
+    needs: [deploy_aws, deploy_azure, deploy_gcp]
+    if: ${{ inputs.auto_run_experiments }}
+    strategy:
+      matrix:
+        cloud: ${{ inputs.deploy_aws && ['aws'] || [] }}${{ inputs.deploy_azure && ['azure'] || [] }}${{ inputs.deploy_gcp && ['gcp'] || [] }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install Dependencies
+        run: pip install -r requirements.txt
+
+      - name: Generate Seed Corpus
+        run: |
+          python src/rag/data/seed_generator.py \
+            --n-clean 1000 \
+            --per-scenario 10
+
+      - name: Build Vector Store
+        run: |
+          python -c "
+          from src.rag.vectorstore.faiss_store import FaissStore
+          import json
+          docs = [json.loads(l) for l in open('src/rag/data/corpus/corpus.jsonl')]
+          FaissStore('data/faiss_index').build(docs)
+          "
+
+      - name: Run All Attack Scenarios
+        run: |
+          python src/rag/experiments/runner.py \
+            --scenarios all \
+            --store-path data/faiss_index \
+            --count 5 \
+            --cloud ${{ matrix.cloud }} \
+            --enable-metrics \
+            --generate-forensics
+
+      - name: Generate Process Trees
+        run: |
+          python src/rag/forensics/process_tree_generator.py \
+            --experiment-results data/experiments/results.json \
+            --output-dir data/forensics/process_trees
+
+      - name: Upload Experiment Results
+        uses: actions/upload-artifact@v4
+        with:
+          name: experiment-results-${{ matrix.cloud }}-${{ github.run_id }}
+          path: |
+            data/experiments/
+            data/forensics/
+          retention-days: 90
+
+  # ==========================================================================
+  # MONITORING DEPLOYMENT JOB
+  # ==========================================================================
+  deploy_monitoring:
+    name: Deploy Monitoring Stack
+    runs-on: ubuntu-latest
+    needs: [deploy_aws, deploy_azure, deploy_gcp]
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Deploy Prometheus
+        run: |
+          docker run -d \
+            --name prometheus \
+            -p 9090:9090 \
+            -v $(pwd)/infrastructure/monitoring/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml \
+            prom/prometheus:latest
+
+      - name: Deploy Grafana
+        run: |
+          docker run -d \
+            --name grafana \
+            -p 3000:3000 \
+            -e GF_SECURITY_ADMIN_PASSWORD=${{ secrets.GRAFANA_ADMIN_PASSWORD }} \
+            -v $(pwd)/infrastructure/monitoring/grafana/dashboards:/var/lib/grafana/dashboards \
+            grafana/grafana:latest
+
+      - name: Import Grafana Dashboards
+        run: |
+          sleep 10  # Wait for Grafana to start
+          for dashboard in infrastructure/monitoring/grafana/dashboards/*.json; do
+            curl -X POST \
+              -H "Content-Type: application/json" \
+              -u admin:${{ secrets.GRAFANA_ADMIN_PASSWORD }} \
+              -d @$dashboard \
+              http://localhost:3000/api/dashboards/db
+          done
+
+  # ==========================================================================
+  # NOTIFICATION JOB
+  # ==========================================================================
+  notify:
+    name: Send Deployment Notification
+    runs-on: ubuntu-latest
+    needs: [deploy_aws, deploy_azure, deploy_gcp, extract_logs, deploy_monitoring]
+    if: always()
+    steps:
+      - name: Create Deployment Summary
+        run: |
+          echo "## Multi-Cloud Deployment Summary" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Environment:** ${{ inputs.environment }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Deployed to:**" >> $GITHUB_STEP_SUMMARY
+          echo "- AWS: ${{ inputs.deploy_aws && '✅' || '⏭️' }}" >> $GITHUB_STEP_SUMMARY
+          echo "- Azure: ${{ inputs.deploy_azure && '✅' || '⏭️' }}" >> $GITHUB_STEP_SUMMARY
+          echo "- GCP: ${{ inputs.deploy_gcp && '✅' || '⏭️' }}" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Experiments Run:** ${{ inputs.auto_run_experiments && 'Yes' || 'No' }}" >> $GITHUB_STEP_SUMMARY
+
+      - name: Comment on PR (if applicable)
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.name,
+              body: '✅ Multi-cloud deployment completed successfully! Check the [workflow run](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}) for details.'
+            })
